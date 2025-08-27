@@ -11,6 +11,7 @@ import pyarrow.fs as pafs
 import pyarrow.parquet as pq
 import streaming
 import torch
+import torch.distributed as dist
 from datasets import load_dataset
 from omegaconf import DictConfig
 from omegaconf import OmegaConf as om
@@ -71,7 +72,9 @@ def main(cfg: DictConfig) -> None:
     local_rank = setup()
     rank, world_size = get_rank_world()
     device = torch.device(f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu")
-
+    if world_size > 1 and not (dist.is_available() and dist.is_initialized()):
+        backend = "nccl" if device.type == "cuda" else "gloo"
+        dist.init_process_group(backend=backend)
     log.info(
         f"Rank {rank}/{world_size} starting on device {device} "
         f"(hostname={os.uname().nodename}, pid={os.getpid()}, time={datetime.now().isoformat()})",
@@ -256,6 +259,8 @@ def main(cfg: DictConfig) -> None:
             log.info(
                 f"Rank {rank} finished writing shard {shard_idx} to Parquet files.",
             )
+        if dist.is_available() and dist.is_initialized():
+            dist.destroy_process_group()
 
 
 if __name__ == "__main__":
