@@ -214,7 +214,7 @@ class H5CSR:
         self.close()
 
 
-class CountDataset(Dataset):
+class CountDataset(torch.utils.data.Dataset):
     """Simple dataset that streams rows from an .h5ad on disk using the
     H5CSR.getrow(idx) API.
 
