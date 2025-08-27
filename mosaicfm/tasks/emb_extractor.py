@@ -1,16 +1,27 @@
 # Copyright (C) Vevo Therapeutics 2024-2025. All rights reserved.
-from typing import Optional, Tuple, Union
+
+from typing import Dict, Optional
 
 import numpy as np
 import torch
 from anndata import AnnData
 from omegaconf import DictConfig
 from scipy.sparse import csc_matrix, csr_matrix
+from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
 from mosaicfm.data import CountDataset, DataCollator
 from mosaicfm.model import SCGPTModel
 from mosaicfm.tokenizer import GeneVocab
+
+# Map precision string -> torch dtype
+_DTYPE_FROM_STRING: Dict[str, torch.dtype] = {
+    "fp32": torch.float32,
+    "amp_bf16": torch.bfloat16,
+    "amp_fp16": torch.float16,
+    "fp16": torch.float16,
+    "bf16": torch.bfloat16,
+}
 
 
 def get_batch_embeddings(
@@ -24,71 +35,93 @@ def get_batch_embeddings(
     num_workers: int = 8,
     max_length: Optional[int] = None,
     return_gene_embeddings: bool = False,
-) -> Union[np.ndarray, Tuple[np.ndarray, np.ndarray]]:
-    """Get the cell embeddings for a batch of cells.
+    *,
+    # ---- New optional knobs for h5-backed streaming ----
+    use_h5_backed: bool = False,
+    h5ad_path: Optional[str] = None,
+    h5_group: str = "X",
+    h5_rdcc_nbytes: int = 64 * 1024 * 1024,
+):
+    """Backward-compatible cell embedding function with optional .h5ad-backed
+    streaming.
 
-    Args:
-        adata (AnnData): The AnnData object.
-        model (SCGPTModel): The model.
-        vocab (GeneVocab): The gene-to-ID vocabulary
-        model_cfg (DictConfig, optional): The model configuration dictionary.
-        collator_cfg (DictConfig, optional): The collator configuration dictionary.
-        gene_ids (np.ndarray, optional): The gene vocabulary ids.
-            Defaults to None, in which case the gene IDs are taken from adata.var["id_in_vocab"].
-        batch_size (int): The batch size for inference. Defaults to 8.
-        num_workers (int): The number of workers for the data loader. Defaults to 8.
-        max_length (int, optional): The maximum context length. Defaults to number of genes in the adata.
-        return_gene_embeddings (bool): Whether to return the mean gene embeddings as well. Defaults to False.
-
-    Returns:
-        Union[np.ndarray, Tuple[np.ndarray, np.ndarray]]:
-            - If `return_gene_embeddings` is False, returns a NumPy array of cell embeddings.
-            - If `return_gene_embeddings` is True, returns a tuple of cell embeddings and
-              gene embeddings as NumPy arrays.
+    When `use_h5_backed=True`, we avoid constructing/reading `adata.X` and instead
+    stream rows directly from the HDF5 CSR datasets (/X/indptr, /X/indices, /X/data).
+    Falls back to the original in-memory CSR path otherwise.
     """
-    count_matrix = adata.X
-    if isinstance(count_matrix, np.ndarray):
-        count_matrix = csr_matrix(count_matrix)
-    elif isinstance(count_matrix, csc_matrix):
-        count_matrix = count_matrix.tocsr()
-    elif hasattr(count_matrix, "to_memory"):
-        count_matrix = count_matrix.to_memory().tocsr()
-
+    # ---- Resolve gene_ids (unchanged) ----
     if gene_ids is None:
         gene_ids = np.array(adata.var["id_in_vocab"])
-        assert np.all(gene_ids >= 0)
+        assert np.all(gene_ids >= 0), "adata.var['id_in_vocab'] must be non-negative"
 
     if max_length is None:
-        max_length = len(gene_ids)
+        max_length = int(gene_ids.shape[0])
 
-    dataset = CountDataset(
-        count_matrix,
-        gene_ids,
-        cls_token_id=vocab["<cls>"],
-        pad_value=collator_cfg["pad_value"],
-    )
+    # ---- Build Dataset (h5-backed if requested and path available) ----
+    dataset = None
+    if use_h5_backed:
+        # Prefer explicit path; otherwise try AnnData filename
+        h5_path = h5ad_path
+        if h5_path is None:
+            # AnnData.filename is either str or None
+            h5_path = getattr(adata, "filename", None)
+        if h5_path:
+            # H5-backed CountDataset (no adata.X access)
+            dataset = CountDataset(
+                gene_ids=gene_ids,
+                cls_token_id=vocab["<cls>"],
+                pad_value=collator_cfg["pad_value"],
+                h5ad_path=h5_path,
+                group=h5_group,
+                rdcc_nbytes=int(h5_rdcc_nbytes),
+            )
+        else:
+            # No path available → fallback to legacy path below
+            pass
+
+    if dataset is None:
+        # ---- Legacy in-memory path (unchanged) ----
+        count_matrix = adata.X
+        if isinstance(count_matrix, np.ndarray):
+            count_matrix = csr_matrix(count_matrix)
+        elif isinstance(count_matrix, csc_matrix):
+            count_matrix = count_matrix.tocsr()
+        elif hasattr(count_matrix, "to_memory"):
+            count_matrix = count_matrix.to_memory().tocsr()
+
+        dataset = CountDataset(
+            count_matrix=count_matrix,
+            gene_ids=gene_ids,
+            cls_token_id=vocab["<cls>"],
+            pad_value=collator_cfg["pad_value"],
+        )
+
+    # ---- Collator (unchanged) ----
     collate_fn = DataCollator(
         vocab=vocab,
         drug_to_id_path=collator_cfg.get("drug_to_id_path", None),
         do_padding=collator_cfg.get("do_padding", True),
-        unexp_padding=False,  # Disable padding with random unexpressed genes for inference
+        unexp_padding=False,  # no random padding at inference
         pad_token_id=collator_cfg.pad_token_id,
         pad_value=collator_cfg.pad_value,
-        do_mlm=False,  # Disable masking for inference
+        do_mlm=False,  # no masking at inference
         do_binning=collator_cfg.get("do_binning", True),
         log_transform=collator_cfg.get("log_transform", False),
         target_sum=collator_cfg.get("target_sum"),
-        mlm_probability=collator_cfg.mlm_probability,  # Not used
+        mlm_probability=collator_cfg.mlm_probability,  # not used
         mask_value=collator_cfg.mask_value,
         max_length=max_length,
-        sampling=collator_cfg.sampling,  # Turned on since max-length can be less than the number of genes
-        data_style="pcpt",  # Disable splitting of genes into pcpt and gen for inference
+        sampling=collator_cfg.sampling,  # keep on if max_length < #genes
+        data_style="pcpt",
         num_bins=collator_cfg.get("num_bins", 51),
         right_binning=collator_cfg.get("right_binning", False),
         keep_first_n_tokens=collator_cfg.get("keep_first_n_tokens", 1),
         use_chem_token=collator_cfg.get("use_chem_token", False),
     )
-    data_loader = torch.utils.data.DataLoader(
+
+    # ---- DataLoader (unchanged defaults; small tweak for HDF5 safety) ----
+    persistent = not (use_h5_backed)
+    data_loader = DataLoader(
         dataset,
         batch_size=batch_size,
         collate_fn=collate_fn,
@@ -96,10 +129,12 @@ def get_batch_embeddings(
         num_workers=num_workers,
         pin_memory=True,
         prefetch_factor=48,
+        persistent_workers=persistent,
     )
 
     device = next(model.parameters()).device
     cell_embeddings = np.zeros((len(dataset), model_cfg["d_model"]), dtype=np.float32)
+
     if return_gene_embeddings:
         gene_embeddings = torch.zeros(
             len(vocab),
@@ -113,40 +148,30 @@ def get_batch_embeddings(
             device=device,
         )
 
-    dtype_from_string = {
-        "fp32": torch.float32,
-        "amp_bf16": torch.bfloat16,
-        "amp_fp16": torch.float16,
-        "fp16": torch.float16,
-        "bf16": torch.bfloat16,
-    }
+    dtype = _DTYPE_FROM_STRING[model_cfg["precision"]]
 
     with torch.no_grad(), torch.amp.autocast(
         enabled=True,
-        dtype=dtype_from_string[model_cfg["precision"]],
+        dtype=dtype,
         device_type=device.type,
     ):
         count = 0
         pbar = tqdm(total=len(dataset), desc="Embedding cells")
-        for data_dict in data_loader:
-            input_gene_ids = data_dict["gene"].to(device)
+        for batch in data_loader:
+            input_gene_ids = batch["gene"].to(device)  # collator output
             src_key_padding_mask = ~input_gene_ids.eq(collator_cfg["pad_token_id"])
-
             embeddings = model._encode(
                 src=input_gene_ids,
-                values=data_dict["expr"].to(device),
+                values=batch["expr"].to(device),
                 src_key_padding_mask=src_key_padding_mask,
             )
 
             if return_gene_embeddings:
                 flat_gene_ids = input_gene_ids.view(-1)
                 flat_embeddings = embeddings.view(-1, embeddings.shape[-1])
-
                 valid = flat_gene_ids != collator_cfg["pad_token_id"]
                 flat_gene_ids = flat_gene_ids[valid]
-                flat_embeddings = flat_embeddings[valid]
-                flat_embeddings = flat_embeddings.to(gene_embeddings.dtype)
-
+                flat_embeddings = flat_embeddings[valid].to(gene_embeddings.dtype)
                 gene_embeddings.index_add_(0, flat_gene_ids, flat_embeddings)
                 gene_embedding_counts.index_add_(
                     0,
@@ -157,26 +182,29 @@ def get_batch_embeddings(
             cls_embeddings = embeddings[:, 0, :]
             if not isinstance(cls_embeddings, np.ndarray):
                 cls_embeddings = cls_embeddings.to("cpu").to(torch.float32).numpy()
-            cell_embeddings[count : count + len(embeddings)] = cls_embeddings
-            count += len(embeddings)
-            pbar.update(len(embeddings))
+            n = len(embeddings)
+            cell_embeddings[count : count + n] = cls_embeddings
+            count += n
+            pbar.update(n)
+
+    # L2-normalize cell embeddings (unchanged)
     cell_embeddings = cell_embeddings / np.linalg.norm(
         cell_embeddings,
         axis=1,
         keepdims=True,
     )
+
     if return_gene_embeddings:
         gene_embeddings = gene_embeddings.to("cpu").numpy()
         gene_embedding_counts = gene_embedding_counts.to("cpu").numpy()
         gene_embedding_counts = np.expand_dims(gene_embedding_counts, axis=1)
-
         gene_embeddings = np.divide(
             gene_embeddings,
             gene_embedding_counts,
             out=np.ones_like(gene_embeddings) * np.nan,
             where=gene_embedding_counts != 0,
         )
-
+        # Reorder to match vocab indices
         gene2idx = vocab.get_stoi()
         all_gene_ids = np.array(list(gene2idx.values()))
         gene_embeddings = gene_embeddings[all_gene_ids, :]

@@ -1,13 +1,14 @@
 # Copyright (C) Vevo Therapeutics 2024-2025. All rights reserved.
+import contextlib
 from collections.abc import MutableSequence
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional
 
+import h5py
 import numpy as np
 import torch
 from composer.core.data_spec import DataSpec
 from datasets import Dataset
 from omegaconf import DictConfig
-from scipy.sparse import csr_matrix
 from streaming import Stream, StreamingDataLoader, StreamingDataset
 
 from mosaicfm.data import DataCollator
@@ -113,7 +114,6 @@ def build_perturbation_dataloader(
     dataset = Dataset.load_from_disk(data_path)
 
     def collate_fn(examples: List[Dict[str, torch.Tensor]]) -> Dict[str, torch.Tensor]:
-
         genes = torch.stack([example["genes"] for example in examples])
         n_genes = len(genes[0])
         expressions_ctrls = torch.stack(
@@ -149,57 +149,127 @@ def build_perturbation_dataloader(
     return data_loader
 
 
-class CountDataset(torch.utils.data.Dataset):
+class H5CSR:
+    """Minimal CSR reader for an .h5ad file (HDF5) storing /X as CSR:
+
+    /X/indptr : int64 [n_rows+1]   /X/indices: int32|int64 [nnz]   /X/data   :
+    float [nnz] Optionally /X/shape exists (or in attrs) for (n_rows, n_cols).
+    """
+
     def __init__(
         self,
-        count_matrix: Union[np.ndarray, csr_matrix],
-        gene_ids: np.ndarray,
+        h5ad_path: str,
+        group: str = "X",
+        rdcc_nbytes: int = 64 * 1024 * 1024,
+    ):
+        self._path = h5ad_path
+        self._group = group
+        self._h5 = h5py.File(h5ad_path, "r", rdcc_nbytes=int(rdcc_nbytes), rdcc_w0=0.75)
+        if group not in self._h5:
+            raise KeyError(
+                f"Group '{group}' not found. Top-level: {list(self._h5.keys())}",
+            )
+        g = self._h5[group]
+        for key in ("indptr", "indices", "data"):
+            if key not in g:
+                raise ValueError(
+                    f"Group '{group}' must contain datasets: indptr, indices, data",
+                )
+        self.indptr = g["indptr"]
+        self.indices = g["indices"]
+        self.data = g["data"]
+
+        # rows from indptr length
+        self.n_rows = int(self.indptr.shape[0]) - 1
+
+        # try to read shape for optional n_cols/orientation info
+        self.n_cols: Optional[int] = None
+        if "shape" in g:
+            s = tuple(map(int, g["shape"][...]))
+            if len(s) == 2:  # noqa: PLR2004
+                self.n_cols = s[1]
+        elif "shape" in g.attrs:
+            s = tuple(map(int, g.attrs["shape"]))
+            if len(s) == 2:  # noqa: PLR2004
+                self.n_cols = s[1]
+
+    def __len__(self) -> int:
+        return self.n_rows
+
+    def getrow(self, i: int):
+        """Return (cols, vals) for row i."""
+        if not (0 <= i < self.n_rows):
+            raise IndexError(i)
+        start = int(self.indptr[i])
+        end = int(self.indptr[i + 1])
+        cols = self.indices[start:end][()]  # small read → NumPy array
+        vals = self.data[start:end][()]
+        return cols, vals
+
+    def close(self):
+        with contextlib.suppress(Exception):
+            self._h5.close()
+
+    def __del__(self):
+        self.close()
+
+
+class CountDataset(Dataset):
+    """Simple dataset that streams rows from an .h5ad on disk using the
+    H5CSR.getrow(idx) API.
+
+    Returns a dict per sample with:
+      - "id": int index
+      - "genes": LongTensor [nnz (+1 if CLS)]
+      - "expressions": FloatTensor [nnz (+1 if CLS)]
+    """
+
+    def __init__(
+        self,
+        h5ad_path: str,
+        gene_ids: np.ndarray,  # length == n_genes, aligned to X columns
+        *,
+        group: str = "X",
         add_cls_token: bool = True,
         cls_token_id: Optional[int] = None,
         pad_value: Optional[float] = None,
+        rdcc_nbytes: int = 64 * 1024 * 1024,
     ):
-        """
-        Args:
-            count_matrix (np.ndarray or csr_matrix): A 2D expression count matrix of shape (n_cells, n_genes).
-                If given as a dense NumPy array, it will be converted to sparse CSR format.
-            gene_ids (np.ndarray): Integer Gene IDs corresponding to gene names in the count matrix (n_genes,).
-            add_cls_token (bool, optional): If True, a CLS token will be added at the beginning of each sample.
-                Defaults to True.
-            cls_token_id (int, optional): The id of the <cls> token. Required if add_cls_token is True.
-            pad_value (float, optional): The expression value used for PAD tokens.
-                Required if add_cls_token is True.
-        """
-        if isinstance(count_matrix, np.ndarray):
-            count_matrix = csr_matrix(count_matrix)
-        if not isinstance(count_matrix, csr_matrix):
+        self.mat = H5CSR(h5ad_path, group=group, rdcc_nbytes=rdcc_nbytes)
+        self.gene_ids = np.asarray(gene_ids, dtype=np.int64)
+
+        # (Optional) quick sanity: if n_cols known, check alignment length
+        if self.mat.n_cols is not None and self.mat.n_cols != self.gene_ids.shape[0]:
             raise ValueError(
-                f"count_matrix must be either an np.ndarray or a scipy.sparse csr_matrix. found {type(count_matrix)}",
+                f"gene_ids length {self.gene_ids.shape[0]} != matrix n_genes {self.mat.n_cols}",
             )
-        self.count_matrix = count_matrix
-        self.gene_ids = gene_ids
 
         self.add_cls_token = add_cls_token
         if self.add_cls_token:
             if cls_token_id is None or pad_value is None:
                 raise ValueError(
-                    "cls_token_id and pad_value must be provided when add_cls_token is True",
+                    "cls_token_id and pad_value are required when add_cls_token=True",
                 )
-            self.cls_token_id = cls_token_id
-            self.pad_value = pad_value
+            self.cls_token_id = int(cls_token_id)
+            self.pad_value = float(pad_value)
 
     def __len__(self) -> int:
-        return self.count_matrix.shape[0]
+        return len(self.mat)
 
-    def __getitem__(self, idx) -> Dict[str, torch.Tensor]:
-        row = self.count_matrix.getrow(idx)
-        nonzero_idx = row.indices
-        values = row.data
-        genes = self.gene_ids[nonzero_idx]
+    def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
+        cols, vals = self.mat.getrow(idx)
+        genes = self.gene_ids[cols]
         if self.add_cls_token:
             genes = np.insert(genes, 0, self.cls_token_id)
-            values = np.insert(values, 0, self.pad_value)
+            vals = np.insert(vals, 0, self.pad_value)
         return {
             "id": idx,
-            "genes": torch.tensor(genes, dtype=torch.long),
-            "expressions": torch.tensor(values, dtype=torch.float),
+            "genes": torch.as_tensor(genes, dtype=torch.long),
+            "expressions": torch.as_tensor(vals, dtype=torch.float32),
         }
+
+    def close(self):
+        self.mat.close()
+
+    def __del__(self):
+        self.close()
