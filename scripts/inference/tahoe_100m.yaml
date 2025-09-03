@@ -15,7 +15,7 @@ dataset:
   cache_dir: "/tahoe/mosaicfm/datasets/HF_cache"
 
 data:
-  batch_size: 128
+  batch_size: 300
   max_length: 2048
   num_workers: 8
   prefetch_factor: 8
